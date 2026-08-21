@@ -483,12 +483,14 @@ impl Notepad {
         self.text != self.saved
     }
 
-    fn toggle_typst(&mut self) {
+    fn toggle_typst(&mut self, ctx: &egui::Context) {
         self.show_typst = !self.show_typst;
         if self.show_typst {
             // force a fresh render when the panel opens
             self.typst.rendered_hash = 0;
         }
+        // keep typing in the editor after toggling
+        ctx.memory_mut(|m| m.request_focus(editor_id()));
     }
 
     fn file_name(&self) -> String {
@@ -865,7 +867,7 @@ impl Notepad {
             self.show_md = !self.show_md;
         }
         if ctx.input_mut(|i| i.consume_shortcut(&sc(M::CTRL, Key::T))) {
-            self.toggle_typst();
+            self.toggle_typst(&ctx);
         }
         if ctx.input_mut(|i| i.consume_shortcut(&sc(M::NONE, Key::F3))) {
             self.find(ctx, false);
@@ -1288,7 +1290,7 @@ impl Notepad {
                         .add(egui::Button::selectable(self.show_typst, "Typst Preview").shortcut_text("Ctrl+T"))
                         .clicked()
                     {
-                        self.toggle_typst();
+                        self.toggle_typst(&ctx);
                     }
                     ui.separator();
                     ui.menu_button("Theme", |ui| {

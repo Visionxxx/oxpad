@@ -2470,6 +2470,7 @@ dependencies = [
  "eframe",
  "egui_commonmark",
  "egui_kittest",
+ "image",
  "rfd",
  "winresource",
 ]

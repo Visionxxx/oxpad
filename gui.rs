@@ -138,6 +138,233 @@ fn configure_focus(ctx: &egui::Context) {
     });
 }
 
+// ---------- Typst live preview ----------
+//
+// Renders the buffer through the `typst` CLI and shows the resulting pages
+// in a side panel. Two ways to use it:
+//   • editing a `.typ` file directly – the buffer is compiled as-is;
+//   • editing a data file (YAML/JSON/TOML) that a Typst template reads –
+//     put a directive near the top of the data file:
+//         # typst: byggemote.typ            (input key defaults to "fil")
+//         # typst: byggemote.typ  data      (custom key)
+//     The buffer is written to a sibling `.oxpad-preview.<ext>` file and the
+//     template is compiled with `--input <key>=<that file>`.
+// Compilation runs on a worker thread after a short typing pause.
+
+const TYPST_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(350);
+const TYPST_PPI: u32 = 110;
+
+type TypstPages = Vec<(usize, usize, Vec<u8>)>; // (width, height, rgba)
+
+#[derive(Default)]
+struct TypstPreview {
+    pages: Vec<egui::TextureHandle>,
+    error: String,
+    rendered_hash: u64, // hash of the buffer the current pages came from
+    seen_hash: u64,     // hash of the buffer last frame (to detect edits)
+    last_edit: Option<std::time::Instant>,
+    rx: Option<std::sync::mpsc::Receiver<Result<TypstPages, String>>>,
+}
+
+// Which Typst file to compile, and how to hand the buffer to it.
+#[derive(Debug)]
+struct TypstJob {
+    main: PathBuf,                // the .typ file given to `typst compile`
+    preview: PathBuf,             // where the buffer is written before compiling
+    input: Option<(String, String)>, // --input key=value
+}
+
+fn hash_text(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+// Parse the `typst:` directive from the first lines of a data file.
+fn typst_directive(text: &str) -> Option<(String, String)> {
+    for line in text.lines().take(30) {
+        let l = line.trim_start_matches(['#', '/', '-', ' ']).trim();
+        if let Some(rest) = l.strip_prefix("typst:") {
+            let mut it = rest.split_whitespace();
+            let main = it.next()?.to_owned();
+            let key = it.next().unwrap_or("fil").to_owned();
+            return Some((main, key));
+        }
+    }
+    None
+}
+
+fn typst_job(path: Option<&PathBuf>, text: &str) -> Result<TypstJob, String> {
+    let path = path.ok_or("Save the file first so the preview knows where to look for the template.")?;
+    let dir = path.parent().map(PathBuf::from).unwrap_or_default();
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ext == "typ" {
+        let preview = dir.join(".oxpad-preview.typ");
+        return Ok(TypstJob { main: preview.clone(), preview, input: None });
+    }
+    let (main, key) = typst_directive(text).ok_or_else(|| {
+        "No template given. Add a line near the top, e.g.  # typst: byggemote.typ".to_string()
+    })?;
+    let main = dir.join(main);
+    if !main.is_file() {
+        return Err(format!("Template not found: {}", main.display()));
+    }
+    let preview_name = format!(".oxpad-preview.{}", if ext.is_empty() { "yaml" } else { &ext });
+    let preview = dir.join(&preview_name);
+    Ok(TypstJob { main, preview, input: Some((key, preview_name)) })
+}
+
+// Runs on the worker thread: write buffer, compile to PNGs, decode them.
+fn typst_render(job: &TypstJob, text: &str) -> Result<TypstPages, String> {
+    std::fs::write(&job.preview, text).map_err(|e| format!("write preview: {e}"))?;
+    // Next to the template, not in /tmp or ~/.local: a snap-packaged `typst`
+    // can see neither (snap hides /tmp and top-level dot-dirs in $HOME).
+    let out_dir = job.main.parent().map(PathBuf::from).unwrap_or_default().join(".oxpad-preview");
+    let _ = std::fs::remove_dir_all(&out_dir);
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("temp dir: {e}"))?;
+    let mut cmd = std::process::Command::new("typst");
+    cmd.arg("compile")
+        .arg(&job.main)
+        .arg("--format")
+        .arg("png")
+        .arg("--ppi")
+        .arg(TYPST_PPI.to_string());
+    if let Some(dir) = job.main.parent() {
+        cmd.current_dir(dir);
+    }
+    if let Some((k, v)) = &job.input {
+        cmd.arg("--input").arg(format!("{k}={v}"));
+    }
+    cmd.arg(out_dir.join("p{0p}.png"));
+    let out = cmd.output().map_err(|e| {
+        format!("Could not run `typst`: {e}\nInstall it from https://typst.app or `snap install typst`.")
+    })?;
+    if !out.status.success() {
+        let s = String::from_utf8_lossy(&out.stderr);
+        return Err(s.trim().to_owned());
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&out_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "png"))
+        .collect();
+    files.sort();
+    let mut pages = Vec::with_capacity(files.len());
+    for f in files {
+        let img = image::open(&f).map_err(|e| format!("decode {}: {e}", f.display()))?.into_rgba8();
+        let (w, h) = img.dimensions();
+        pages.push((w as usize, h as usize, img.into_raw()));
+    }
+    Ok(pages)
+}
+
+impl TypstPreview {
+    // Called every frame while the panel is open. Starts a render after the
+    // debounce, and picks up finished renders.
+    fn tick(&mut self, ctx: &egui::Context, path: Option<&PathBuf>, text: &str) {
+        // collect a finished render
+        if let Some(rx) = &self.rx {
+            match rx.try_recv() {
+                Ok(Ok(pages)) => {
+                    self.pages = pages
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (w, h, rgba))| {
+                            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                            ctx.load_texture(format!("typst_page_{i}"), img, egui::TextureOptions::LINEAR)
+                        })
+                        .collect();
+                    self.error.clear();
+                    self.rx = None;
+                }
+                Ok(Err(e)) => {
+                    self.error = e;
+                    self.rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.error = "Render thread died".into();
+                    self.rx = None;
+                }
+            }
+        }
+        let hash = hash_text(text);
+        if hash == self.rendered_hash {
+            return;
+        }
+        // wait for a typing pause: restart the clock on every change
+        let now = std::time::Instant::now();
+        if hash != self.seen_hash {
+            self.seen_hash = hash;
+            self.last_edit = Some(now);
+        }
+        let since = self.last_edit.unwrap_or(now);
+        if now.duration_since(since) < TYPST_DEBOUNCE {
+            ctx.request_repaint_after(TYPST_DEBOUNCE);
+            return;
+        }
+        if self.rx.is_some() {
+            // a render is already running; check again when it finishes
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        self.rendered_hash = hash;
+        self.last_edit = None;
+        let job = match typst_job(path, text) {
+            Ok(j) => j,
+            Err(e) => {
+                self.error = e;
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.rx = Some(rx);
+        let text = text.to_owned();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(typst_render(&job, &text));
+            ctx.request_repaint();
+        });
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        if !self.error.is_empty() {
+            egui::Frame::new()
+                .fill(ui.visuals().error_fg_color.gamma_multiply(0.12))
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.colored_label(ui.visuals().error_fg_color, "Typst error");
+                    ui.add(egui::Label::new(egui::RichText::new(&self.error).monospace().size(11.0)).wrap());
+                });
+        }
+        if self.rx.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak("Rendering…");
+            });
+        }
+        let width = ui.available_width();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for tex in &self.pages {
+                let [w, h] = tex.size();
+                let size = egui::vec2(width, width * h as f32 / w as f32);
+                egui::Frame::new()
+                    .fill(egui::Color32::WHITE)
+                    .shadow(egui::epaint::Shadow { offset: [0, 2], blur: 6, spread: 0, color: egui::Color32::from_black_alpha(60) })
+                    .show(ui, |ui| {
+                        ui.add(egui::Image::from_texture(tex).fit_to_exact_size(size));
+                    });
+                ui.add_space(10.0);
+            }
+            if self.pages.is_empty() && self.error.is_empty() && self.rx.is_none() {
+                ui.weak("Nothing rendered yet.");
+            }
+        });
+    }
+}
+
 struct Notepad {
     path: Option<PathBuf>,
     text: String,
@@ -162,6 +389,9 @@ struct Notepad {
     // markdown preview
     show_md: bool,
     md_cache: egui_commonmark::CommonMarkCache,
+    // typst live preview (side panel)
+    show_typst: bool,
+    typst: TypstPreview,
     // scroll direction while drag-selecting past the edge of the view
     drag_scroll: egui::Vec2,
     last_title: String,
@@ -208,6 +438,8 @@ impl Notepad {
             show_line_numbers: true,
             show_md: std::env::var_os("OXPAD_MD").is_some(),
             md_cache: Default::default(),
+            show_typst: std::env::var_os("OXPAD_TYPST").is_some(),
+            typst: TypstPreview::default(),
             drag_scroll: egui::Vec2::ZERO,
             last_title: String::new(),
             encoding: "UTF-8",
@@ -249,6 +481,14 @@ impl Notepad {
 
     fn is_dirty(&self) -> bool {
         self.text != self.saved
+    }
+
+    fn toggle_typst(&mut self) {
+        self.show_typst = !self.show_typst;
+        if self.show_typst {
+            // force a fresh render when the panel opens
+            self.typst.rendered_hash = 0;
+        }
     }
 
     fn file_name(&self) -> String {
@@ -623,6 +863,9 @@ impl Notepad {
         }
         if ctx.input_mut(|i| i.consume_shortcut(&sc(M::CTRL, Key::M))) {
             self.show_md = !self.show_md;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(M::CTRL, Key::T))) {
+            self.toggle_typst();
         }
         if ctx.input_mut(|i| i.consume_shortcut(&sc(M::NONE, Key::F3))) {
             self.find(ctx, false);
@@ -1041,6 +1284,12 @@ impl Notepad {
                     {
                         self.show_md = !self.show_md;
                     }
+                    if ui
+                        .add(egui::Button::selectable(self.show_typst, "Typst Preview").shortcut_text("Ctrl+T"))
+                        .clicked()
+                    {
+                        self.toggle_typst();
+                    }
                     ui.separator();
                     ui.menu_button("Theme", |ui| {
                         let mut pref = ctx.options(|o| o.theme_preference);
@@ -1235,6 +1484,16 @@ impl Notepad {
             });
         }
 
+        // ---------- typst preview (side panel, editor stays on the left) ----------
+        if self.show_typst {
+            self.typst.tick(&ctx, self.path.as_ref(), &self.text);
+            let default_w = ui.available_width() * 0.45;
+            egui::Panel::right("typst_preview")
+                .resizable(true)
+                .default_size(default_w).min_size(200.0)
+                .show(ui, |ui| self.typst.ui(ui));
+        }
+
         // ---------- markdown preview ----------
         if self.show_md {
             egui::CentralPanel::default().show(ui, |ui| {
@@ -1261,6 +1520,58 @@ mod tests {
         let mut p = Notepad::new(None);
         p.text = text.into();
         (p, egui::Context::default())
+    }
+
+    // ---------- typst preview ----------
+
+    #[test]
+    fn typst_directive_parses_yaml_and_typ_comments() {
+        assert_eq!(typst_directive("# typst: mal.typ\nfoo: 1"), Some(("mal.typ".into(), "fil".into())));
+        assert_eq!(typst_directive("// typst: a.typ data"), Some(("a.typ".into(), "data".into())));
+        assert_eq!(typst_directive("#   typst:   b.typ  "), Some(("b.typ".into(), "fil".into())));
+        assert_eq!(typst_directive("foo: bar\n# no directive"), None);
+    }
+
+    #[test]
+    fn typst_job_needs_saved_file_and_template() {
+        assert!(typst_job(None, "# typst: x.typ").is_err());
+        let dir = std::env::temp_dir().join("oxpad-test-typst-job");
+        let _ = std::fs::create_dir_all(&dir);
+        let yaml = dir.join("m.yaml");
+        // missing template → error naming it
+        let e = typst_job(Some(&yaml), "# typst: nope.typ").unwrap_err();
+        assert!(e.contains("nope.typ"), "{e}");
+        // no directive → helpful error
+        assert!(typst_job(Some(&yaml), "a: 1").unwrap_err().contains("typst:"));
+        // existing template → input key + sibling preview file
+        std::fs::write(dir.join("main.typ"), "").unwrap();
+        let j = typst_job(Some(&yaml), "# typst: main.typ").unwrap();
+        assert_eq!(j.main, dir.join("main.typ"));
+        assert_eq!(j.preview, dir.join(".oxpad-preview.yaml"));
+        assert_eq!(j.input, Some(("fil".into(), ".oxpad-preview.yaml".into())));
+        // a .typ file is compiled as itself
+        let j = typst_job(Some(&dir.join("doc.typ")), "= Hi").unwrap();
+        assert_eq!(j.main, dir.join(".oxpad-preview.typ"));
+        assert_eq!(j.input, None);
+    }
+
+    #[test]
+    fn typst_render_produces_pages() {
+        if std::process::Command::new("typst").arg("--version").output().is_err() {
+            eprintln!("typst not installed, skipping");
+            return;
+        }
+        // not /tmp: a snap-packaged typst can't read it
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-typst-render");
+        let _ = std::fs::create_dir_all(&dir);
+        let job = typst_job(Some(&dir.join("doc.typ")), "").unwrap();
+        let pages = typst_render(&job, "= Hello\n#pagebreak()\nPage two").unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(pages[0].0 > 100 && pages[0].1 > 100);
+        assert_eq!(pages[0].2.len(), pages[0].0 * pages[0].1 * 4);
+        // a compile error is reported, not panicked on
+        let err = typst_render(&job, "#let x = ").unwrap_err();
+        assert!(err.contains("error"), "{err}");
     }
 
     #[test]

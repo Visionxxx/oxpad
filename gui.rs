@@ -339,11 +339,21 @@ impl TypstPreview {
                     ui.add(egui::Label::new(egui::RichText::new(&self.error).monospace().size(11.0)).wrap());
                 });
         }
+        // "Rendering…" is drawn as an overlay in the corner so the pages never jump
         if self.rx.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.weak("Rendering…");
-            });
+            let rect = ui.available_rect_before_wrap();
+            egui::Area::new(ui.id().with("typst_busy"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(rect.right() - 8.0, rect.top() + 8.0))
+                .pivot(egui::Align2::RIGHT_TOP)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.weak("Rendering…");
+                        });
+                    });
+                });
         }
         let width = ui.available_width();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {

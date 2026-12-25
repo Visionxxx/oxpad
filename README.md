@@ -11,6 +11,7 @@ A simple notepad written in Rust – in two flavors:
 - Edit: Undo/Redo, Cut/Copy/Paste, Find/Replace, Go To line, Time/Date
 - Format: Word wrap, font size
 - View: Zoom, status bar, **Markdown preview** (Ctrl+M) with fully rendered text
+- **Typst live preview** (Ctrl+T) in a side panel; needs the `typst` command installed
 - Status bar with line/column, zoom, line-ending type and UTF-8
 - Prompts to save when closing with unsaved changes
 
@@ -27,6 +28,7 @@ A simple notepad written in Rust – in two flavors:
 | Ctrl+G | Go to line |
 | F5 | Insert time/date |
 | Ctrl+M | Toggle markdown preview |
+| Ctrl+T | Toggle Typst preview |
 | Ctrl+Q | Exit |
 
 The terminal version uses ^S=save, ^P=markdown preview, ^Q=quit.

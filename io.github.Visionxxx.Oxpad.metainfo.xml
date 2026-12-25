@@ -49,6 +49,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.0" date="2026-12-25">
+      <description>
+        <p>Typst live preview, and fixes for four ways text could be lost.</p>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-07-30">
       <description>
         <p>Flathub packaging and AppStream metadata.</p>

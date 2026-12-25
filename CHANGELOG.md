@@ -3,6 +3,20 @@
 All notable changes to Oxpad are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Typst live preview side panel (Ctrl+T).
+
+### Fixed
+
+- Saving is atomic: a full disk or a crash can no longer leave a half-written file.
+- Reload no longer empties the document when the file has been deleted.
+- Terminal edition: unreadable or non-UTF-8 files no longer open as empty.
+- Terminal edition: Ctrl+Q asks again when there are unsaved changes, and a
+  failed save no longer exits the editor.
+
 ## [0.3.1] – 2026-07-30
 
 ### Added

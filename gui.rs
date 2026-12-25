@@ -2,7 +2,10 @@
 // On Windows, run as a GUI app instead of opening a console window behind us.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod fileio;
+
 use eframe::egui;
+use fileio::{read_text, write_atomic};
 use std::io::Write as _;
 use std::path::PathBuf;
 
@@ -85,16 +88,6 @@ fn app_icon() -> egui::IconData {
         }
     }
     egui::IconData { rgba, width: S as u32, height: S as u32 }
-}
-
-// Read a file as UTF-8, falling back to Latin-1 (ISO-8859-1) so legacy
-// files don't silently open as an empty document.
-fn read_text(p: &std::path::Path) -> std::io::Result<(String, &'static str)> {
-    let bytes = std::fs::read(p)?;
-    match String::from_utf8(bytes) {
-        Ok(s) => Ok((s, "UTF-8")),
-        Err(e) => Ok((e.into_bytes().iter().map(|&b| b as char).collect(), "Latin-1")),
-    }
 }
 
 fn mtime(p: &std::path::Path) -> Option<std::time::SystemTime> {
@@ -515,7 +508,7 @@ impl Notepad {
 
     fn write_file(&mut self) {
         if let Some(p) = self.path.clone() {
-            match std::fs::write(&p, &self.text) {
+            match write_atomic(&p, self.text.as_bytes()) {
                 Ok(_) => {
                     self.saved = self.text.clone();
                     self.status_msg = "Saved!".into();
@@ -582,6 +575,20 @@ impl Notepad {
         self.disk_changed = false;
         self.status_msg.clear();
         true
+    }
+
+    // Reload after an outside change. If the file is gone, keep the text:
+    // it may be the only copy left.
+    fn reload(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.path.clone() else { return };
+        if matches!(p.try_exists(), Ok(false)) {
+            self.saved.clear(); // marks the document as modified
+            self.disk_changed = false;
+            self.disk_mtime = None;
+            self.status_msg = "File no longer exists. Text kept, save to recreate it.".into();
+            return;
+        }
+        self.load(ctx, Some(p));
     }
 
     fn load(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
@@ -1362,8 +1369,7 @@ impl Notepad {
                         ui.label("Reloading discards your unsaved edits!");
                     }
                     if ui.button("Reload").clicked() {
-                        let p = self.path.clone();
-                        self.load(&ctx, p);
+                        self.reload(&ctx);
                     }
                     if ui.button("Ignore").clicked() {
                         self.disk_changed = false;
@@ -1672,6 +1678,17 @@ mod tests {
         assert_eq!(p.text, "blåbær");
         assert_eq!(p.encoding, "Latin-1");
         assert!(!p.is_dirty());
+    }
+
+    #[test]
+    fn reload_of_a_deleted_file_keeps_the_text() {
+        let f = std::env::temp_dir().join(format!("oxpad_deleted_{}.txt", std::process::id()));
+        std::fs::write(&f, "precious").unwrap();
+        let mut p = Notepad::new(Some(f.clone()));
+        std::fs::remove_file(&f).unwrap();
+        p.reload(&egui::Context::default());
+        assert_eq!(p.text, "precious");
+        assert!(p.is_dirty());
     }
 
     #[test]
